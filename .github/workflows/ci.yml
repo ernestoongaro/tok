@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash version
+        run: /bin/bash --version
+
+      - name: Run test suite
+        run: /bin/bash ./tests/test_tok.sh
+
+      - name: Run shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning tok install.sh tests/test_tok.sh
