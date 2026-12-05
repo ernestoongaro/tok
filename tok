@@ -70,7 +70,7 @@ expand_path() {
   # shellcheck disable=SC2088
   case "$p" in
     "~")   printf '%s' "$HOME" ;;
-    "~/"*) printf '%s/%s' "$HOME" "${p#~/}" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${p#"~/"}" ;;
     *)     printf '%s' "$p" ;;
   esac
 }
@@ -336,7 +336,7 @@ ssh_env_read() {
   local rest="${spec#ssh:}"
   local host="${rest%%:*}" rpath="${rest#*:}"
   # shellcheck disable=SC2016
-  local rd_script='file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#~/}" ;; esac; [[ -f "$file" ]] || exit 0; line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" 2>/dev/null | tail -n 1 || true); [[ -z "$line" ]] && exit 0; raw="${line#*=}"; case "$raw" in '\''*'\'') raw="${raw#\'\''}"; raw="${raw%\'\''}"; printf "%s" "$raw" | sed "s/'\''\\\\'\'''\''/'\''/g" ;; \"*\") raw="${raw#\"}"; raw="${raw%\"}" ; printf "%s" "$raw" ;; *) printf "%s" "$raw" ;; esac'
+  local rd_script='file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#\~/}" ;; esac; [[ -f "$file" ]] || exit 0; line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" 2>/dev/null | tail -n 1 || true); [[ -z "$line" ]] && exit 0; raw="${line#*=}"; case "$raw" in '\''*'\'') raw="${raw#\'\''}"; raw="${raw%\'\''}"; printf "%s" "$raw" | sed "s/'\''\\\\'\'''\''/'\''/g" ;; \"*\") raw="${raw#\"}"; raw="${raw%\"}" ; printf "%s" "$raw" ;; *) printf "%s" "$raw" ;; esac'
   # shellcheck disable=SC2029
   ssh -o BatchMode=yes -o ConnectTimeout=3 "$host" \
     "bash -c $(shell_single_quote "$rd_script") _ $(shell_single_quote "$rpath") $(shell_single_quote "$var")" \
@@ -350,7 +350,7 @@ ssh_env_write() {
   local quoted
   quoted="$(dotenv_quote "$value")"
   # shellcheck disable=SC2016
-  local wr_script='set -uo pipefail; umask 077; file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#~/}" ;; esac; IFS= read -r quoted || true; mkdir -p "$(dirname "$file")"; [[ -f "$file" ]] || { : > "$file"; chmod 600 "$file"; }; tmp="$(mktemp "${file}.XXXXXX")" || exit 1; chmod 600 "$tmp"; grep -Ev "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" > "$tmp" 2>/dev/null || true; printf "export %s=%s\n" "$var" "$quoted" >> "$tmp"; mv "$tmp" "$file"; chmod 600 "$file"'
+  local wr_script='set -uo pipefail; umask 077; file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#\~/}" ;; esac; IFS= read -r quoted || true; mkdir -p "$(dirname "$file")"; [[ -f "$file" ]] || { : > "$file"; chmod 600 "$file"; }; tmp="$(mktemp "${file}.XXXXXX")" || exit 1; chmod 600 "$tmp"; grep -Ev "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" > "$tmp" 2>/dev/null || true; printf "export %s=%s\n" "$var" "$quoted" >> "$tmp"; mv "$tmp" "$file"; chmod 600 "$file"'
   # shellcheck disable=SC2029
   printf '%s\n' "$quoted" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" \
     "bash -c $(shell_single_quote "$wr_script") _ $(shell_single_quote "$rpath") $(shell_single_quote "$var")" \
@@ -362,7 +362,7 @@ ssh_env_rm() {
   local rest="${spec#ssh:}"
   local host="${rest%%:*}" rpath="${rest#*:}"
   # shellcheck disable=SC2016
-  local rm_script='set -uo pipefail; umask 077; file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#~/}" ;; esac; [[ -f "$file" ]] || exit 0; tmp="$(mktemp "${file}.XXXXXX")" || exit 1; chmod 600 "$tmp"; grep -Ev "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" > "$tmp" 2>/dev/null || true; mv "$tmp" "$file"; chmod 600 "$file"'
+  local rm_script='set -uo pipefail; umask 077; file="$1"; var="$2"; case "$file" in "~/"*) file="$HOME/${file#\~/}" ;; esac; [[ -f "$file" ]] || exit 0; tmp="$(mktemp "${file}.XXXXXX")" || exit 1; chmod 600 "$tmp"; grep -Ev "^[[:space:]]*(export[[:space:]]+)?${var}=" "$file" > "$tmp" 2>/dev/null || true; mv "$tmp" "$file"; chmod 600 "$file"'
   # shellcheck disable=SC2029
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" \
     "bash -c $(shell_single_quote "$rm_script") _ $(shell_single_quote "$rpath") $(shell_single_quote "$var")" \

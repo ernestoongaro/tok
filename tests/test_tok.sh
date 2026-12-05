@@ -138,10 +138,17 @@ check_out="$("$TOK" check alpha)"
 assert_rc "tok check passes for valid token" 0 $?
 assert_contains "tok check reports OK" "OK" "$check_out"
 
-# 12. tok import from existing .env
-printf 'export GAMMA_TOKEN="imported-secret-9999"\n' > "$TMP_ROOT/import.env"
-"$TOK" import gamma >/dev/null
-assert_rc "tok import succeeds" 0 $?
+# 12. tok import from existing .env (including ~/ tilde expansion)
+mkdir -p "$TMP_ROOT/fakehome/.config"
+printf 'export GAMMA_TOKEN="imported-secret-9999"\n' > "$TMP_ROOT/fakehome/.config/gamma.env"
+cat > "$TOK_REGISTRY" <<EOF
+# Test registry
+alpha   | ALPHA_TOKEN   | mock-ok | sk- | $SYNC_ENV,$SYNC_ENV2 | Alpha service token
+beta    | BETA_SECRET   |         |     |                      | Keyring-only secret
+gamma   | GAMMA_TOKEN   |         |     | ~/.config/gamma.env  | Import test token
+EOF
+HOME="$TMP_ROOT/fakehome" "$TOK" import gamma >/dev/null
+assert_rc "tok import with ~/ path succeeds" 0 $?
 assert_eq "tok import populates primary store" "imported-secret-9999" "$("$TOK" get gamma)"
 
 # 13. tok sync refreshes deleted .env target
@@ -151,11 +158,11 @@ assert_rc "tok sync succeeds" 0 $?
 assert_contains "tok sync recreated target" 'export ALPHA_TOKEN="sk-valid-1234567890"' "$(cat "$SYNC_ENV2")"
 
 # 14. tok rm & --keep-synced
-"$TOK" rm gamma --keep-synced >/dev/null
+HOME="$TMP_ROOT/fakehome" "$TOK" rm gamma --keep-synced >/dev/null
 assert_rc "tok rm --keep-synced succeeds" 0 $?
 "$TOK" get gamma >/dev/null 2>&1
 assert_rc "gamma removed from store" 1 $?
-assert_contains "gamma preserved in sync file" "imported-secret-9999" "$(cat "$TMP_ROOT/import.env")"
+assert_contains "gamma preserved in sync file" "imported-secret-9999" "$(cat "$TMP_ROOT/fakehome/.config/gamma.env")"
 
 "$TOK" rm alpha >/dev/null
 assert_rc "tok rm clears store and sync targets" 0 $?
