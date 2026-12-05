@@ -61,7 +61,7 @@ export TOK_SERVICE="tok-test"
 # 2. tok init
 "$TOK" init >/dev/null
 assert_rc "tok init succeeds" 0 $?
-[[ -f "$TOK_REGISTRY" ]]
+test -f "$TOK_REGISTRY"
 assert_rc "tok init creates registry.conf" 0 $?
 
 # 3. tok doctor on file backend

@@ -67,6 +67,7 @@ trim() {
 
 expand_path() {
   local p="$1"
+  # shellcheck disable=SC2088
   case "$p" in
     "~")   printf '%s' "$HOME" ;;
     "~/"*) printf '%s/%s' "$HOME" "${p#~/}" ;;
@@ -260,7 +261,8 @@ backend_secret_tool_get() {
 }
 
 backend_secret_tool_set() {
-  local key="$1" value="$2" var="${3:-$key}"
+  local key="$1" value="$2"
+  local var="${3:-$key}"
   printf '%s' "$value" | secret-tool store --label="tok: $key ($var)" service "$TOK_SERVICE" key "$key" \
     || die "secret-tool write failed (is your keyring unlocked?)"
 }
@@ -384,7 +386,8 @@ store_get() {
 }
 
 store_set() {
-  local key="$1" value="$2" var="${3:-$key}"
+  local key="$1" value="$2"
+  local var="${3:-$key}"
   ensure_backend
   case "$ACTIVE_BACKEND" in
     keychain)    backend_keychain_set "$key" "$value" ;;
