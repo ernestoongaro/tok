@@ -266,5 +266,73 @@ MOCK_KC_DB="$MOCK_KC" PATH="$MOCK_BIN:$PATH" TOK_BACKEND="keychain" "$TOK" rm be
 MOCK_KC_DB="$MOCK_KC" PATH="$MOCK_BIN:$PATH" TOK_BACKEND="keychain" "$TOK" get beta >/dev/null 2>&1
 assert_rc "keychain backend rm deletes item" 1 $?
 
+# 17. Pluggable approval gate: custom approver functions, leases, lock, unlock, status
+APPROVER_LOG="$TMP_ROOT/approver.log"
+cat > "$TOK_CONFIG_DIR/approvers.sh" <<EOF
+approve_always_deny() {
+  printf 'deny:%s:%s\n' "\$1" "\$2" >> "$APPROVER_LOG"
+  return 1
+}
+approve_always_allow() {
+  printf 'allow:%s:%s\n' "\$1" "\$2" >> "$APPROVER_LOG"
+  return 0
+}
+EOF
+
+# Seed beta in file store for approval gate tests
+printf 'gated-secret-123456\n' | "$TOK" beta --stdin --no-verify >/dev/null
+
+# Deny fails closed (no secret leaked)
+denied_out="$(TOK_APPROVER="always_deny" "$TOK" get beta 2>/dev/null || true)"
+assert_eq "denied approver leaks no secret" "" "$denied_out"
+TOK_APPROVER="always_deny" "$TOK" get beta >/dev/null 2>&1
+assert_rc "denied approver exits non-zero" 1 $?
+
+# Allow succeeds and caches lease so 2nd call does NOT re-invoke approver
+: > "$APPROVER_LOG"
+got_gated="$(TOK_APPROVER="always_allow" TOK_APPROVAL_TTL="60" "$TOK" get beta)"
+assert_eq "allowed approver returns secret" "gated-secret-123456" "$got_gated"
+got_cached="$(TOK_APPROVER="always_allow" TOK_APPROVAL_TTL="60" "$TOK" get beta)"
+assert_eq "cached lease returns secret" "gated-secret-123456" "$got_cached"
+assert_eq "approver called only once while lease active" "1" "$(wc -l < "$APPROVER_LOG" | tr -d ' ')"
+
+# tok status reports active lease
+status_out="$(TOK_APPROVER="always_allow" "$TOK" status)"
+assert_contains "tok status lists unlocked key" "beta" "$status_out"
+
+# tok lock revokes lease -> next call with deny fails closed
+"$TOK" lock beta >/dev/null
+TOK_APPROVER="always_deny" "$TOK" get beta >/dev/null 2>&1
+assert_rc "tok lock revokes lease immediately" 1 $?
+
+# tok unlock pre-grants global lease
+TOK_APPROVER="always_allow" "$TOK" unlock --for 2m >/dev/null
+got_pre="$(TOK_APPROVER="always_deny" "$TOK" get beta)"
+assert_eq "tok unlock global lease satisfies subsequent get" "gated-secret-123456" "$got_pre"
+"$TOK" lock >/dev/null
+
+# Standalone executable approver script works with tok exec --only
+EXEC_APPROVER="$TMP_ROOT/my-approver.sh"
+cat > "$EXEC_APPROVER" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == "beta" ]] && exit 0
+exit 1
+EOF
+chmod +x "$EXEC_APPROVER"
+exec_gated="$(TOK_APPROVER="$EXEC_APPROVER" TOK_APPROVAL_TTL="0" "$TOK" exec --only beta -- bash -c 'printf %s "$BETA_SECRET"')"
+assert_eq "executable approver script works with tok exec --only" "gated-secret-123456" "$exec_gated"
+
+# Bare approver name must never resolve to an executable in the cwd
+HIJACK_DIR="$TMP_ROOT/hijack"
+mkdir -p "$HIJACK_DIR"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$HIJACK_DIR/always_deny"
+chmod +x "$HIJACK_DIR/always_deny"
+(cd "$HIJACK_DIR" && TOK_APPROVER="always_deny" TOK_APPROVAL_TTL="0" "$TOK" get beta >/dev/null 2>&1)
+assert_rc "cwd executable cannot hijack named approver" 1 $?
+
+# Invalid TTL fails closed
+TOK_APPROVER="always_allow" TOK_APPROVAL_TTL="5x" "$TOK" get beta >/dev/null 2>&1
+assert_rc "invalid approval TTL fails closed" 1 $?
+
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

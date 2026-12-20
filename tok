@@ -14,18 +14,28 @@
 
 set -uo pipefail
 
-TOK_VERSION="0.1.0"
+TOK_VERSION="0.2.0"
 TOK_CONFIG_DIR="${TOK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tok}"
 TOK_DATA_DIR="${TOK_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/tok}"
 TOK_REGISTRY="${TOK_REGISTRY:-$TOK_CONFIG_DIR/registry.conf}"
 TOK_VERIFIERS="${TOK_VERIFIERS:-$TOK_CONFIG_DIR/verifiers.sh}"
+TOK_APPROVERS="${TOK_APPROVERS:-$TOK_CONFIG_DIR/approvers.sh}"
 TOK_SETTINGS="${TOK_SETTINGS:-$TOK_CONFIG_DIR/config}"
 TOK_FILE_STORE="${TOK_FILE_STORE:-$TOK_DATA_DIR/store.env}"
+TOK_LEASE_DIR="${TOK_LEASE_DIR:-$TOK_DATA_DIR/leases}"
 TOK_SERVICE="${TOK_SERVICE:-tok}"
 TOK_BACKEND="${TOK_BACKEND:-}"
 TOK_KEYCHAIN="${TOK_KEYCHAIN:-}"
+TOK_APPROVER="${TOK_APPROVER:-}"
+TOK_APPROVAL_TTL="${TOK_APPROVAL_TTL:-300}"
+TOK_APPROVAL_TIMEOUT="${TOK_APPROVAL_TIMEOUT:-60}"
+TOK_APPROVAL_SCOPE="${TOK_APPROVAL_SCOPE:-key}"
+TOK_NTFY_SERVER="${TOK_NTFY_SERVER:-https://ntfy.sh}"
+TOK_NTFY_TOPIC="${TOK_NTFY_TOPIC:-}"
+TOK_NTFY_REPLY_TOPIC="${TOK_NTFY_REPLY_TOPIC:-}"
+TOK_NTFY_TOKEN="${TOK_NTFY_TOKEN:-}"
 
-# Load optional user settings (TOK_BACKEND, TOK_SERVICE, TOK_KEYCHAIN, etc.)
+# Load optional user settings (TOK_BACKEND, TOK_SERVICE, TOK_KEYCHAIN, TOK_APPROVER, etc.)
 if [[ -f "$TOK_SETTINGS" ]]; then
   # shellcheck disable=SC1090
   . "$TOK_SETTINGS"
@@ -35,6 +45,12 @@ fi
 if [[ -f "$TOK_VERIFIERS" ]]; then
   # shellcheck disable=SC1090
   . "$TOK_VERIFIERS"
+fi
+
+# Load optional user-defined approvers (functions named approve_<name>)
+if [[ -f "$TOK_APPROVERS" ]]; then
+  # shellcheck disable=SC1090
+  . "$TOK_APPROVERS"
 fi
 
 # Parallel arrays for Bash 3.2+ compatibility (stock macOS /bin/bash)
@@ -627,6 +643,11 @@ cmd_doctor() {
   printf '  Service:      %s\n' "$TOK_SERVICE"
   printf '  Registry:     %s (%s)\n' "$TOK_REGISTRY" "$([[ -f "$TOK_REGISTRY" ]] && echo "exists" || echo "missing — run: tok init")"
   printf '  Verifiers:    %s (%s)\n' "$TOK_VERIFIERS" "$([[ -f "$TOK_VERIFIERS" ]] && echo "loaded" || echo "optional, not set")"
+  printf '  Approver:     %s' "${TOK_APPROVER:-none (disabled)}"
+  if [[ -n "$TOK_APPROVER" && "$TOK_APPROVER" != "none" ]]; then
+    printf ' (ttl=%ss, scope=%s, timeout=%ss)' "$(parse_duration "$TOK_APPROVAL_TTL")" "$TOK_APPROVAL_SCOPE" "$TOK_APPROVAL_TIMEOUT"
+  fi
+  printf '\n'
   if [[ "$detected" == "file" ]]; then
     printf '  File store:   %s\n' "$TOK_FILE_STORE"
   fi
@@ -754,11 +775,325 @@ cmd_set() {
   printf '\n'
 }
 
+# ---------------------------------------------------------------------------
+# Pluggable approval gate & short-lived leases
+# ---------------------------------------------------------------------------
+
+parse_duration() {
+  local raw="${1:-300}"
+  [[ "$raw" =~ ^[0-9]+[smh]?$ ]] || die "Invalid duration '$raw' (use e.g. 300, 90s, 5m, 1h)."
+  case "$raw" in
+    *h) printf '%d' "$(( ${raw%h} * 3600 ))" ;;
+    *m) printf '%d' "$(( ${raw%m} * 60 ))" ;;
+    *s) printf '%d' "${raw%s}" ;;
+    *)  printf '%d' "$raw" ;;
+  esac
+}
+
+format_duration() {
+  local secs="${1:-0}"
+  if (( secs <= 0 )); then
+    printf 'once'
+  elif (( secs % 3600 == 0 )); then
+    printf '%dh' "$(( secs / 3600 ))"
+  elif (( secs % 60 == 0 )); then
+    printf '%dm' "$(( secs / 60 ))"
+  else
+    printf '%ds' "$secs"
+  fi
+}
+
+generate_nonce() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 8
+  elif [[ -r /dev/urandom ]]; then
+    od -An -N8 -tx1 /dev/urandom | tr -d ' \n'
+  else
+    printf '%s%s%s' "$$" "$(date +%s)" "$RANDOM"
+  fi
+}
+
+lease_safe_name() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+lease_file_for() {
+  local name="$1"
+  printf '%s/%s.lease' "$TOK_LEASE_DIR" "$(lease_safe_name "$name")"
+}
+
+lease_remaining() {
+  local name="$1" f exp now
+  f="$(lease_file_for "$name")"
+  [[ -f "$f" ]] || { printf '0'; return 1; }
+  exp="$(cat "$f" 2>/dev/null || echo 0)"
+  [[ "$exp" =~ ^[0-9]+$ ]] || { rm -f "$f"; printf '0'; return 1; }
+  now="$(date +%s)"
+  if (( exp > now )); then
+    printf '%d' "$(( exp - now ))"
+    return 0
+  fi
+  rm -f "$f"
+  printf '0'
+  return 1
+}
+
+lease_grant() {
+  local name="$1" ttl="$2" f exp
+  (( ttl > 0 )) || return 0
+  mkdir -p "$TOK_LEASE_DIR"
+  chmod 700 "$TOK_LEASE_DIR"
+  f="$(lease_file_for "$name")"
+  exp="$(( $(date +%s) + ttl ))"
+  ( umask 077 && printf '%s\n' "$exp" > "$f" )
+}
+
+lease_revoke() {
+  local target="${1:-}"
+  [[ -d "$TOK_LEASE_DIR" ]] || return 0
+  if [[ -n "$target" ]]; then
+    rm -f "$(lease_file_for "$target")"
+  else
+    rm -f "$TOK_LEASE_DIR"/*.lease 2>/dev/null || true
+  fi
+}
+
+approve_tty() {
+  local key="$1" ttl="$2" reason="$3" ans
+  [[ -r /dev/tty ]] || {
+    printf 'tok: tty approver requires an interactive terminal (run: tok unlock %s)\n' "$key" >&2
+    return 1
+  }
+  printf 'tok: Approve access to "%s" (%s) [%s]? [y/N] ' "$key" "$(format_duration "$ttl")" "$reason" > /dev/tty
+  IFS= read -r ans < /dev/tty || return 1
+  case "$ans" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+approve_touchid() {
+  local key="$1" ttl="$2" reason="$3"
+  [[ "$(uname -s 2>/dev/null)" == "Darwin" ]] || {
+    printf 'tok: touchid approver is only supported on macOS.\n' >&2
+    return 1
+  }
+  command -v swift >/dev/null 2>&1 || {
+    printf 'tok: touchid approver requires swift (Xcode Command Line Tools).\n' >&2
+    return 1
+  }
+  local prompt
+  prompt="Approve tok access to '${key}' ($(format_duration "$ttl"))"
+  TOK_TOUCHID_PROMPT="$prompt" swift -e '
+import Foundation
+import LocalAuthentication
+let ctx = LAContext()
+let reason = ProcessInfo.processInfo.environment["TOK_TOUCHID_PROMPT"] ?? "Approve tok secret access"
+let sem = DispatchSemaphore(value: 0)
+var ok = false
+ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+    ok = success
+    sem.signal()
+}
+sem.wait()
+exit(ok ? 0 : 1)
+' 2>/dev/null
+}
+
+approve_ntfy() {
+  local key="$1" ttl="$2" reason="$3"
+  command -v curl >/dev/null 2>&1 || {
+    printf 'tok: ntfy approver requires curl.\n' >&2
+    return 1
+  }
+  [[ -n "$TOK_NTFY_TOPIC" ]] || {
+    printf 'tok: TOK_NTFY_TOPIC is not set (configure in %s).\n' "$TOK_SETTINGS" >&2
+    return 1
+  }
+  local server="${TOK_NTFY_SERVER%/}"
+  local topic="$TOK_NTFY_TOPIC"
+  local reply_topic="${TOK_NTFY_REPLY_TOPIC:-${topic}-reply}"
+  local timeout="${TOK_APPROVAL_TIMEOUT:-60}"
+  local nonce ttl_human host reply_url actions
+  nonce="$(generate_nonce)"
+  ttl_human="$(format_duration "$ttl")"
+  host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+  reply_url="${server}/${reply_topic}"
+
+  local auth_args=()
+  if [[ -n "$TOK_NTFY_TOKEN" ]]; then
+    auth_args=(-H "Authorization: Bearer $TOK_NTFY_TOKEN")
+  fi
+
+  # Build ntfy HTTP action buttons (if TOK_NTFY_TOKEN is set, pass it in action headers too)
+  local act_auth=""
+  if [[ -n "$TOK_NTFY_TOKEN" ]]; then
+    act_auth=", headers.Authorization=Bearer ${TOK_NTFY_TOKEN}"
+  fi
+  actions="http, Approve (${ttl_human}), ${reply_url}, method=POST, body=approve:${nonce}${act_auth}, clear=true; http, Deny, ${reply_url}, method=POST, body=deny:${nonce}${act_auth}, clear=true"
+
+  local sse_fifo sse_pid
+  sse_fifo="$(mktemp -u "${TMPDIR:-/tmp}/tok-ntfy-XXXXXX")"
+  mkfifo "$sse_fifo"
+  chmod 600 "$sse_fifo"
+
+  # Subscribe to reply topic SSE stream first to avoid any race with fast taps
+  curl -sS -N --max-time "$timeout" ${auth_args[@]+"${auth_args[@]}"} \
+    "${reply_url}/sse" > "$sse_fifo" 2>/dev/null &
+  sse_pid=$!
+
+  # Give SSE connection a brief moment to establish, then send push notification
+  (
+    sleep 0.3
+    curl -sS -m 15 -o /dev/null ${auth_args[@]+"${auth_args[@]}"} \
+      -H "Title: tok: Approve '${key}'?" \
+      -H "Priority: high" \
+      -H "Tags: lock,key" \
+      -H "Actions: ${actions}" \
+      -d "$(printf 'Host: %s\nKey: %s\nLease: %s\nContext: %s' "$host" "$key" "$ttl_human" "$reason")" \
+      "${server}/${topic}" 2>/dev/null || true
+  ) &
+
+  printf 'tok: Approval requested via ntfy for "%s" (waiting up to %ss)...\n' "$key" "$timeout" >&2
+
+  local rc=1 line
+  while IFS= read -r line; do
+    case "$line" in
+      *"\"message\":\"approve:${nonce}\""*|*"\"message\": \"approve:${nonce}\""*)
+        rc=0
+        break
+        ;;
+      *"\"message\":\"deny:${nonce}\""*|*"\"message\": \"deny:${nonce}\""*)
+        rc=1
+        break
+        ;;
+    esac
+  done < "$sse_fifo"
+
+  kill "$sse_pid" 2>/dev/null || true
+  wait "$sse_pid" 2>/dev/null || true
+  rm -f "$sse_fifo"
+  return "$rc"
+}
+
+run_approver() {
+  local key="$1" ttl="$2" reason="$3"
+  local approver="$TOK_APPROVER"
+  if [[ "$approver" == */* ]]; then
+    [[ -x "$approver" ]] || die "Approver '$approver' is not an executable file."
+    "$approver" "$key" "$ttl" "$reason"
+    return $?
+  fi
+  local fn="approve_${approver//-/_}"
+  if declare -F "$fn" >/dev/null 2>&1; then
+    "$fn" "$key" "$ttl" "$reason"
+    return $?
+  fi
+  die "Unknown approver '$approver' (expected: ntfy, touchid, tty, executable path, or approve_<name> in $TOK_APPROVERS)."
+}
+
+require_approval() {
+  local key="$1" reason="${2:-tok access}"
+  [[ -n "$TOK_APPROVER" && "$TOK_APPROVER" != "none" ]] || return 0
+
+  # Global lease (_all) or per-key lease satisfies gate
+  if lease_remaining "_all" >/dev/null; then
+    return 0
+  fi
+  if [[ "$TOK_APPROVAL_SCOPE" != "all" ]] && lease_remaining "$key" >/dev/null; then
+    return 0
+  fi
+
+  local ttl
+  ttl="$(parse_duration "$TOK_APPROVAL_TTL")" || exit 1
+  if run_approver "$key" "$ttl" "$reason"; then
+    if [[ "$TOK_APPROVAL_SCOPE" == "all" ]]; then
+      lease_grant "_all" "$ttl"
+    else
+      lease_grant "$key" "$ttl"
+    fi
+    return 0
+  fi
+  die "Access to '$key' denied or timed out (approver: $TOK_APPROVER)."
+}
+
+cmd_unlock() {
+  local key="" ttl_override=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --for)
+        [[ $# -ge 2 ]] || die "Usage: tok unlock [key] [--for <ttl>]"
+        ttl_override="$2"
+        shift 2
+        ;;
+      -*)
+        die "Unknown option for unlock: $1"
+        ;;
+      *)
+        key="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [[ -n "$TOK_APPROVER" && "$TOK_APPROVER" != "none" ]] || {
+    printf 'tok: No approver configured (TOK_APPROVER is unset); vault is not gated.\n'
+    return 0
+  }
+
+  local ttl
+  ttl="$(parse_duration "${ttl_override:-$TOK_APPROVAL_TTL}")" || exit 1
+  local label="${key:-all keys}"
+  if run_approver "$label" "$ttl" "manual tok unlock"; then
+    if [[ -n "$key" && "$TOK_APPROVAL_SCOPE" != "all" ]]; then
+      lease_grant "$key" "$ttl"
+      printf '  Unlocked %s for %s.\n' "$key" "$(format_duration "$ttl")"
+    else
+      lease_grant "_all" "$ttl"
+      printf '  Unlocked all keys for %s.\n' "$(format_duration "$ttl")"
+    fi
+    return 0
+  fi
+  die "Unlock denied or timed out."
+}
+
+cmd_lock() {
+  local key="${1:-}"
+  lease_revoke "$key"
+  if [[ -n "$key" ]]; then
+    printf '  Locked %s.\n' "$key"
+  else
+    printf '  Locked all keys.\n'
+  fi
+}
+
+cmd_status() {
+  printf '\n  Approver:  %s\n' "${TOK_APPROVER:-none (disabled)}"
+  printf '  Default:   ttl=%s  scope=%s  timeout=%ss\n' \
+    "$(format_duration "$(parse_duration "$TOK_APPROVAL_TTL")")" \
+    "$TOK_APPROVAL_SCOPE" "$TOK_APPROVAL_TIMEOUT"
+  printf '  Leases:\n'
+  local found=0 f name rem
+  if [[ -d "$TOK_LEASE_DIR" ]]; then
+    for f in "$TOK_LEASE_DIR"/*.lease; do
+      [[ -f "$f" ]] || continue
+      name="$(basename "$f" .lease)"
+      if rem="$(lease_remaining "$name")"; then
+        printf '    %-18s unlocked (%ds remaining)\n' "$name" "$rem"
+        found=1
+      fi
+    done
+  fi
+  (( found == 0 )) && printf '    (all locked)\n'
+  printf '\n'
+}
+
 cmd_get() {
   local key="$1"
   load_registry
   ensure_backend
   find_index "$key" >/dev/null || die "Unknown token '$key'. Try: tok ls"
+  require_approval "$key" "tok get $key"
   local val
   val="$(store_get "$key")"
   [[ -n "$val" ]] || die "Token '$key' is not set."
@@ -772,6 +1107,7 @@ cmd_env() {
   if (( $# > 0 )); then
     for key in "$@"; do
       i="$(find_index "$key")" || die "Unknown token '$key'. Try: tok ls"
+      require_approval "$key" "tok env $key"
       var="${REG_VARS[$i]}"
       val="$(store_get "$key")"
       if [[ -n "$val" ]]; then
@@ -779,6 +1115,7 @@ cmd_env() {
       fi
     done
   else
+    require_approval "_all" "tok env (all)"
     for (( i = 0; i < ${#REG_KEYS[@]}; i++ )); do
       key="${REG_KEYS[$i]}"
       var="${REG_VARS[$i]}"
@@ -825,11 +1162,13 @@ cmd_exec() {
       key="$(trim "$key")"
       [[ -z "$key" ]] && continue
       i="$(find_index "$key")" || die "Unknown token '$key'. Try: tok ls"
+      require_approval "$key" "tok exec $1"
       var="${REG_VARS[$i]}"
       val="$(store_get "$key")"
       [[ -n "$val" ]] && export "$var=$val"
     done
   else
+    require_approval "_all" "tok exec $1"
     for (( i = 0; i < ${#REG_KEYS[@]}; i++ )); do
       key="${REG_KEYS[$i]}"
       var="${REG_VARS[$i]}"
@@ -986,6 +1325,10 @@ Usage:
   tok check [key]           Live-verify stored token(s) against their APIs
   tok rm <key> [--keep-synced]
                             Remove token from store (and sync targets unless --keep-synced)
+  tok unlock [key] [--for 5m]
+                            Trigger configured approver and grant a temporary lease
+  tok lock [key]            Revoke active approval lease(s) immediately
+  tok status                Show approval gate configuration and active leases
   tok init                  Create starter registry at \$TOK_REGISTRY
   tok doctor                Show active backend, paths, and run store self-test
   tok version               Show version
@@ -994,6 +1337,15 @@ Environment variables:
   TOK_BACKEND               auto (default), keychain, secret-tool, or file
   TOK_REGISTRY              Path to registry.conf (default: ~/.config/tok/registry.conf)
   TOK_VERIFIERS             Path to custom verifiers (default: ~/.config/tok/verifiers.sh)
+  TOK_APPROVERS             Path to custom approvers (default: ~/.config/tok/approvers.sh)
+  TOK_APPROVER              Approval gate plugin: ntfy, touchid, tty, custom name, or executable path
+  TOK_APPROVAL_TTL          Lease duration after approval (default: 300 / 5m; 0 = every call)
+  TOK_APPROVAL_TIMEOUT      Seconds to wait for approval response (default: 60)
+  TOK_APPROVAL_SCOPE        key (default) or all
+  TOK_NTFY_SERVER           ntfy server URL (default: https://ntfy.sh)
+  TOK_NTFY_TOPIC            ntfy push topic for approval notifications
+  TOK_NTFY_REPLY_TOPIC      ntfy reply topic (default: \${TOK_NTFY_TOPIC}-reply)
+  TOK_NTFY_TOKEN            Optional ntfy Bearer access token
   TOK_SERVICE               Keyring service name (default: tok)
   TOK_FILE_STORE            Path for file backend (default: ~/.local/share/tok/store.env)
 EOF
@@ -1037,6 +1389,16 @@ main() {
       local keep=0
       [[ "${3:-}" == "--keep-synced" ]] && keep=1
       cmd_rm "$2" "$keep"
+      ;;
+    unlock)
+      shift
+      cmd_unlock "$@"
+      ;;
+    lock)
+      cmd_lock "${2:-}"
+      ;;
+    status)
+      cmd_status
       ;;
     -*)
       die "Unknown option '$1'. Run: tok --help"

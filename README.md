@@ -88,7 +88,32 @@ tok sync [key]                  # push stored token(s) to configured .env / ssh:
 tok import [key]                # import existing .env / ssh: tokens into your OS keyring
 tok check [key]                 # live-verify stored token(s) against their APIs
 tok rm <key> [--keep-synced]    # delete from store (and sync targets unless --keep-synced)
+tok unlock [key] [--for 5m]     # trigger approver and grant a temporary lease
+tok lock [key]                  # revoke active approval lease(s) immediately
+tok status                      # show approver config and active leases
 tok doctor                      # show backend, paths, tools, and run round-trip test
+```
+
+## Pluggable approval gate (step-up auth for agents)
+
+Set `TOK_APPROVER` in `~/.config/tok/config` to require human approval before `tok get`, `tok env`, or `tok exec` releases a secret. Approved keys get a short-lived lease (`TOK_APPROVAL_TTL`, default `300s`) so back-to-back tool calls don't spam you, and `tok lock` revokes all leases immediately.
+
+| Approver (`TOK_APPROVER`) | How it works |
+| --- | --- |
+| `ntfy` | Sends a push via `ntfy.sh` (or self-hosted `TOK_NTFY_SERVER`) with persistent **Approve** / **Deny** buttons and waits on an outbound SSE stream (no open ports or VPN required). |
+| `touchid` | Native macOS Touch ID / Apple Watch / password prompt via `LocalAuthentication`. |
+| `tty` | Interactive `[y/N]` prompt on `/dev/tty`. |
+| `<name>` or `/path/to/script` | Calls `approve_<name> "$key" "$ttl" "$reason"` in `~/.config/tok/approvers.sh` (see [`examples/approvers.sh`](./examples/approvers.sh)) or executes a standalone script (`0` = approve, non-zero = deny). |
+
+Example `~/.config/tok/config` for `ntfy` push-to-phone approval:
+
+```bash
+TOK_APPROVER="ntfy"
+TOK_APPROVAL_TTL="5m"
+TOK_APPROVAL_TIMEOUT="60"
+TOK_NTFY_TOPIC="my-secret-random-topic"
+# Optional for authenticated ntfy topics:
+# TOK_NTFY_TOKEN="tk_..."
 ```
 
 ## Migrating existing `.env` files into your keyring
